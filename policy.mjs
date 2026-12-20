@@ -18,7 +18,7 @@ export const typeOf = r => {
   const n = Number(roomId(r)) % 100;
   return n === 5 ? 'family' : n <= 2 ? 'single' : 'double';
 };
-export const bool = value => value === true || value === 1 || ['true', 'yes', '1'].includes(String(value).toLowerCase());
+export const bool = value => value === true || value === 1 || ['true', 'yes', '1'].includes(String(value).trim().toLowerCase());
 export const occupied = r => !['', '0', 'null', 'none', 'false', 'undefined'].includes(id(r?.occupied_by).toLowerCase());
 export const cleanerPresent = r => !['', '0', 'null', 'none', 'false', 'undefined', 'no'].includes(id(r?.cleaner_inside).toLowerCase());
 export const knownVacancy = r => Object.hasOwn(r, 'occupied_by') && Object.hasOwn(r, 'cleaner_inside');
@@ -53,14 +53,14 @@ export function preferences(b) {
   else if (/\broom\s*[1-4]0[1-5]\b/.test(c)) exact = c.match(/\broom\s*([1-4]0[1-5])\b/)[1];
   const avoidRoom = c.match(/(?:avoid|not|anything but|away from)\s+(?:room\s*)?([1-4]0[1-5])\b/)?.[1];
   if (avoidRoom === exact) exact = null;
-  // A family room can accommodate any documented booking type. If type data is
-  // missing, reserve a family room rather than risking a downgrade.
+  // The matcher cannot establish minimum capacity without a known type.
   const knownType = normalizeType(b.room_type) || normalizeType(b.type) || normalizeType(b.requested_room_type) || normalizeType(b.roomType);
-  const baseType = knownType || (b.allowDoubleFallback ? 'double' : 'family');
+  const baseType = knownType;
   let requested = baseType;
   if (/\bfamily room\b|\b(?:two|three|four|[234]) (?:kids|children)\b|\b(?:extra|another) (?:child|kid)\b|\broom for (?:three|four|3|4)\b/.test(c)) requested = 'family';
   else if (rank[baseType] < 2 && /\b(?:double|twin|queen|king) (?:room|bed)\b|\b(?:bigger|larger|wider) (?:bed|room)\b|\b(?:share|sharing) (?:a|the|one) bed\b|\b(?:sister|brother|partner|wife|husband|friend|boyfriend|girlfriend) (?:is |will be |will )?joining\b|\b(?:two|2) of us\b|\b(?:room|bed) for (?:two|2)\b|\bnot a single\b/.test(c)) requested = 'double';
-  const minFloor = /(?:or (?:higher|above)|and above|at least (?:floor )?[1-4])/.test(c) ? floor : null;
+  if (/\b(?:top|upper) half\b/.test(c)) floor = 3;
+  const minFloor = /(?:or (?:higher|above)|and above|at least (?:floor )?[1-4]|(?:top|upper) half)/.test(c) ? floor : null;
   const maxFloor = /(?:or (?:lower|below)|and below|no higher than)/.test(c) ? floor : null;
   const access = stepFree || /(?:can.?t|cannot|unable to|difficulty with|trouble with|struggle with|not able to|avoid).{0,28}(?:stairs|steps)|(?:stairs|steps).{0,30}(?:hard|impossible|struggle|unable)|without (?:any )?(?:steps|stairs)|no (?:steps|flights of stairs)|walk(?:ing)? frame|stair[- ]free/.test(c);
   return { stepFree: access, floor, minFloor, maxFloor, avoidFloor, direction, exact, near, avoidRoom, requiredFloor, requested, baseType, knownType };
@@ -68,7 +68,9 @@ export function preferences(b) {
 
 export function compatible(b, r, excluded = new Set()) {
   const p = preferences(b);
-  if (!ready(r) || excluded.has(roomId(r))) return false;
+  if (!p.knownType || !ready(r) || excluded.has(roomId(r))) return false;
+  const accessKnown = /^(true|false|yes|no|0|1)$/i.test(String(b.step_free ?? '').trim());
+  if (!accessKnown && floorOf(r) !== 1) return false;
   if (rank[typeOf(r)] < rank[p.baseType]) return false;
   if (p.stepFree && floorOf(r) !== 1) return false;
   // Room comments are preferences; missing a preference is better than
@@ -87,9 +89,7 @@ export function roomCost(b, r, future = []) {
   if (p.direction > 0) cost += 5 * (4 - f);
   if (p.exact && p.exact !== n) cost += 110;
   if (p.near) cost += Math.floor(Number(p.near) / 100) === f ? 2 * Math.abs(Number(p.near) - Number(n)) : 70;
-  if (!p.knownType) {
-    cost += (f === 1 ? 0 : 90) + (typeOf(r) === 'family' ? -18 : 65);
-  } else if (!p.stepFree && f === 1 && p.floor !== 1) cost += 35;
+  if (!p.stepFree && f === 1 && p.floor !== 1) cost += 35;
   // Reserve scarce rooms for known later guests with access/type requirements.
   for (const other of future) {
     const q = preferences(other);
@@ -163,6 +163,17 @@ export function classifyMessage(text) {
   if (has(/\b(?:lost|left behind|left my|forgot my|forgotten|missing (?:wallet|passport|phone|bag|laptop|keys|charger|watch|suitcase|earrings)|found property)\b/)) t.add('lost_property');
   if (has(/(?:flight|train|plane|bus).{0,30}delay\w*|(?:get (?:there|to you|in)|reach|arrive|check in).{0,35}(?:1[01]\s*pm|2[1-3]:\d\d|midnight)|llegar.{0,18}tarde/)) t.add('late_arrival');
   if (has(/before (?:the |normal |official |our )?check[- ]?in|(?:room|check in|arrive|get in).{0,30}(?:earlier|ahead of time)|antes del check/)) t.add('early_checkin');
+  if (/darwaza.*lock nahi|lock nahi ho/.test(s)) {
+    t.add('room_problem'); t.add('safety');
+    return { topics:[...t], escalate:true, repair:true, seriousRoomHazard:false };
+  }
+  if (/refund from my last hotel|refund.*(?:came through|already received)/.test(s)) t.delete('refund');
+  if (/should(?:n't| not) have to pay|don't think.*have to pay/.test(s)) t.add('refund');
+  if (/keep it down|quieten down/.test(s)) t.add('noise');
+  if (/housekeeping find|handed in|anyone found/.test(s)) t.add('lost_property');
+  if (/later than we said|don't give our room away/.test(s)) t.add('late_arrival');
+  if (/get into the room sooner|check in sooner/.test(s)) t.add('early_checkin');
+  if (/chemist nearby|pharmacy nearby/.test(s)) t.add('question');
   if (harm) t.add('safety');
   if (!t.size || has(/\b(?:breakfast|parking|wifi|wi-fi|restaurant|laundry|check[- ]?out time|checkout time|directions|luggage storage|opening hours|hotel address|reception hours)\b/)) t.add('question');
   const seriousRoomHazard = harm && physical && has(/\b(?:fire|smoke|sparks?|gas leak|smell gas|gas smell|flood\w*|ceiling.*(?:water|leak|collaps)|water.*ceiling|exposed wire|electric shock|electrocut\w*)\b/);
@@ -188,3 +199,4 @@ export function makeReply(text, p = classifyMessage(text)) {
   }
   return parts.join(' ');
 }
+

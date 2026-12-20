@@ -24,7 +24,7 @@ test('sparse arrivals recover nested booking rows, including step-free and famil
   const sent = [];
   const e = new HotelEngine({
     get: async () => ({bookings: [], incoming: [{bookingId:' b9001 ',roomType:'double',stepFree:true},
-      {booking_id:'B9002',room_type:'family'}, {booking_id:'B9003',room_type:'single',comment:'Please put me on floor 3 or higher.'},
+      {booking_id:'B9002',room_type:'family',step_free:false}, {booking_id:'B9003',room_type:'single',step_free:false,comment:'Please put me on floor 3 or higher.'},
       {booking_id:'B9004',room_type:'single',comment:'I cannot use stairs.'}]}),
     post: async (path,data) => {sent.push(data); return {}; }
   },{log:()=>{}});
@@ -35,7 +35,7 @@ test('sparse arrivals recover nested booking rows, including step-free and famil
   assert.deepEqual(Object.fromEntries(sent.map(x=>[x.booking_id,x.room])),{B9001:103,B9002:205,B9003:401,B9004:101});
 });
 
-test('incomplete report retries before a last-resort double; known family never downsized', async () => {
+test('incomplete bookings stay pending; known family never downsized', async () => {
   const sent=[];
   const e=new HotelEngine({get:async()=>({bookings:[]}),post:async(path,b)=>{sent.push(b);return {}; }},{log:()=>{}});
   e.time=900;
@@ -44,7 +44,7 @@ test('incomplete report retries before a last-resort double; known family never 
   for(const k of ['A','F']) e.processEvent({type:'guest.arrived',data:{booking_id:k},occurred_at:'15:00'});
   await e.recoverArrivals(); await e.allocate(); assert.equal(sent.length,0);
   e.time=910; await e.allocate();
-  assert.deepEqual(sent,[{booking_id:'A',room:103}]);
+  assert.deepEqual(sent,[]);
 });
 
 test('an occupied inspection room stays prioritized through a failed move and a clean snapshot',async()=>{
@@ -95,14 +95,14 @@ test('bigger bed comment prefers double and never leaves a guest without a booke
   assert.equal(planAssignments([c], [room(201)])[0].room.room, 201);
   assert.equal(planAssignments([booking('Z', 'single', { step_free: true })], [room(201)]).length, 0);
 });
-test('booking update variants and invalid room types are normalized; an unknown booking type conservatively gets a family room', () => {
+test('booking updates normalize room types and unknown capacity stays pending', () => {
   const e = new HotelEngine({}, { log: () => {} });
   e.processEvent({ event_id: 1, type: 'booking.created', occurred_at: '11:00', data: { booking_id: 'X' } });
   e.upsert({ booking_id: 'X', room_type: 'single room' });
   assert.equal(e.bookings.get('X').room_type, 'single');
   e.processEvent({ event_id: 2, type: 'booking.changed', occurred_at: '11:10', data: { booking_id: 'X', change: { field: 'comment', new_value: 'Need bigger bed' } } });
   assert.equal(preferences(e.bookings.get('X')).requested, 'double');
-  assert.equal(planAssignments([{ booking_id: 'U' }], [room(201), room(205)])[0].room.room, 205);
+  assert.equal(planAssignments([{ booking_id: 'U' }], [room(101), room(105)]).length, 0);
 });
 test('classification supports compound messages and escalation constraints', () => {
   const a = classifyMessage('The shower is leaking and there is water through the ceiling. I want my money back.');
@@ -223,4 +223,64 @@ test('API integration: current events override stale report, reply once, allocat
   eventList.push({ event_id: 5, type: 'cleaning.finished', occurred_at: '06:35', data: { room: cleaned.room } });
   await engine.cycle();
   assert.equal(calls.filter(c => c.path === '/clean').length, 3);
+});
+for (const base of [0,1]) test('fetches all booking pages, first page '+base,async()=>{
+  const api={get:async path=>{
+    const page=path==='/bookings'?base:base+1;
+    if(path!=='/bookings') assert.equal(path,'/bookings?page='+(base+1));
+    return {page,pages:2,report_time:'10:00',bookings:[page===base?booking('X'):booking('Y','double',{step_free:true})]};
+  }};
+  const e=new HotelEngine(api,{log:()=>{}}); await e.syncReport();
+  assert.equal(e.bookings.size,2);
+  assert.equal(compatible(e.bookings.get('Y'),room(405)),false);
+});
+test('fire door notice targets the floor above, moves its occupant and prevents reuse',async()=>{
+  const sent=[];
+  const e=new HotelEngine({post:async(path,b)=>{sent.push(b);return {}}},{log:()=>{}});
+  for (const r of [room(305),room(405,'family',{occupied_by:'G'}),room(401)]) e.rooms.set(String(r.room),r);
+  e.upsert(booking('G','family',{status:'checked_in',room:405}));
+  e.autoNotice('The fire door on floor 3 is stuck. Until it is fixed tomorrow, nobody can stay above that floor. Guests who are up there need another room by 16:56, and nobody new can be sent there.');
+  await e.relocate();
+  assert.deepEqual(sent,[{booking_id:'G',room:305}]);
+  assert.deepEqual([...e.blocked].sort(),['401','405']);
+  e.time=1200;e.releaseTemporaryRooms();assert.ok(e.blocked.has('405'));
+});
+test('indirect preferences and service messages',()=>{
+  const b=booking('A','family',{comment:'Top half of the building this time, please.'});
+  assert.equal(planAssignments([b],[room(105),room(305)])[0].room.room,305);
+  assert.equal(classifyMessage('The refund from my last hotel came through. Is Friday free?').escalate,false);
+  assert.equal(classifyMessage('Kamre ka darwaza lock nahi ho raha').repair,true);
+  assert.deepEqual(classifyMessage('Could we get into the room sooner than planned?').topics,['early_checkin']);
+  assert.deepEqual(classifyMessage('Can you ask the group to keep it down?').topics,['noise']);
+});
+
+test('missing access data limits placement to floor one, including padded flags', () => {
+  for (const v of [undefined, null, 'unknown', ' true ']) {
+    const b = booking('guest', 'double', { step_free: v });
+    assert.equal(compatible(b,room(303)),false);
+    assert.equal(compatible(b,room(103)),true);
+  }
+});
+test('mismatched report snapshots never commit a partial first page',async()=>{
+  const e=new HotelEngine({get:async path=>({
+    page:path==='/bookings'?1:2,pages:2,report_time:path==='/bookings'?'09:00':'10:00',
+    bookings:[booking('partial')]
+  })},{log:()=>{}});
+  e.upsert(booking('existing'));
+  await assert.rejects(e.syncReport(),/changed booking report/);
+  assert.deepEqual([...e.bookings.keys()],['existing']);
+});
+test('an unavailable event stream prevents a stale assignment',async()=>{
+  const e=new HotelEngine({get:async()=>{throw new Error('offline');},post:async()=>assert.fail('unexpected write')},{log:()=>{},now:()=>500});
+  e.initialized=true; e.lastReport=400; e.lastStatus=400;
+  e.upsert(booking('waiting','double',{status:'arrived'}));
+  e.rooms.set('103',room(103));
+  await e.cycle();
+  assert.equal(e.stats.assignments,0);
+});
+test('clearing a notice block does not clear an unresolved repair hazard',async()=>{
+  const e=new HotelEngine({},{log:()=>{}});
+  e.rooms.set('203',room(203)); e.blocked.add('203'); e.faulted.add('203');
+  e.queueCommand('unblock 203'); await e.runManual();
+  assert.ok(e.excludes().has('203'));
 });

@@ -123,6 +123,17 @@ export class HotelEngine {
   async syncReport() {
     const obj = await this.read('/bookings');
     const rows = reportRows(obj);
+    const first = Number(obj.page ?? 1), pages = Number(obj.pages ?? 1);
+    if (![0,1].includes(first) || !Number.isInteger(pages) || pages < 1 || pages > 50)
+      throw new Error('Unrecognized booking pagination. Check API report.');
+    for (let i=1; i<pages; i++) {
+      const page = first + i;
+      const part = await this.read('/bookings?page=' + page);
+      if (Number(part.page) !== page || Number(part.pages) !== pages ||
+          (obj.report_time && part.report_time !== obj.report_time) || !Array.isArray(part.bookings))
+        throw new Error('Incomplete or changed booking report at page ' + page + '. Retrying.');
+      rows.push(...reportRows(part));
+    }
     for (const b of rows) {
       this.upsert(b);
       const k = bookingId(b);
@@ -135,7 +146,7 @@ export class HotelEngine {
     this.lastReport = this.realNow();
   }
   async recoverArrivals() {
-    const incomplete = () => this.waiters().filter(b => !preferences(b).knownType);
+    const incomplete = () => this.waiters().filter(b => !preferences(b).knownType || b.step_free == null);
     if (!incomplete().length) return;
     if (this.realNow() - this.lastRecovery > 3200) {
       this.lastRecovery = this.realNow();
@@ -225,7 +236,7 @@ export class HotelEngine {
         if (mid && !this.replies.has(mid)) {
           const policy = classifyMessage(d.text);
           this.messages.set(mid, { ...d, policy, when, deadline: when + (policy.topics.includes('safety') ? 30 : 120) });
-          this.say('MESSAGE', 'Message ' + mid + ': ' + policy.topics.join(', ') + ' | ' + d.text);
+          this.say('MESSAGE', 'Message ' + mid + ': ' + policy.topics.join(', '));
           if (policy.repair) this.queueRepair({ booking: k, when, urgent: policy.topics.includes('safety'), hazard: policy.seriousRoomHazard,
             room: d.room ?? (staying(this.bookings.get(k)) ? this.bookings.get(k)?.room : undefined) });
         }
@@ -315,7 +326,7 @@ export class HotelEngine {
     return [...this.arrivals.entries()].map(([k, since]) => {
       const b = this.bookings.get(k);
       return b && !terminal(b) && this.at() < since + 30 && !this.findRoom(b) && !this.activeAssignments.has(k) ?
-        { ...b, waitSince: since, allowDoubleFallback: this.at() - since >= 8 && !preferences(b).knownType && !/family|three children|two children/i.test(b.comment ?? '') } : null;
+        { ...b, waitSince: since } : null;
     }).filter(Boolean);
   }
   future() {
@@ -328,8 +339,11 @@ export class HotelEngine {
     if (!live || !compatible(b, live, this.excludes())) return false;
     if (!moving && this.findRoom(b)) { this.arrivals.delete(k); return false; }
     const old = this.findRoom(b);
+    if (!preferences(b).knownType) {
+      if (!this.waitDiagnostics.has(k)) this.say('REVIEW', k + ' missing booking details. Refreshing report before assigning.');
+      this.waitDiagnostics.set(k,'missing'); return false;
+    }
     if (moving && (!old || roomId(old) === rk)) return false;
-    if (!preferences(b).knownType) this.say('REVIEW', k + ' missing booking type; selecting ' + typeOf(live) + ' on floor ' + floorOf(live) + ' after report lookup.');
     const succeeded = await this.action('/assign', { booking_id: b.booking_id ?? b.id, room: live.room }, 'assign:' + k, {cooldown: 850});
     if (!succeeded) return false;
     this.arrivals.delete(k);
@@ -441,7 +455,12 @@ export class HotelEngine {
     const ord = { ground: 1, first: 1, second: 2, third: 3, fourth: 4 };
     for (const m of s.matchAll(/\b(?:floor|level)\s*([1-4])\b|\b([1-4])(?:st|nd|rd|th)?\s*(?:floor|level)\b|\b(ground|first|second|third|fourth)\s*[- ]?floor\b/g)) {
       const floor = Number(m[1] ?? m[2] ?? ord[m[3]]);
-      for (const r of this.rooms.values()) if (floorOf(r) === floor) targeted.add(roomId(r));
+      const above = /\babove (?:that|this|the|floor|level)\b/.test(s);
+      const below = /\bbelow (?:that|this|the|floor|level)\b/.test(s);
+      for (const r of this.rooms.values()) {
+        const f = floorOf(r);
+        if (above ? f > floor : below ? f < floor : f === floor) targeted.add(roomId(r));
+      }
     }
     // Only act automatically on clearly described operational instructions.
     const closure = /\b(?:evacuat\w*|close[ds]?|closure|out of service|unavailable|must be empty|must be vacant|no (?:new )?guests|do not (?:use|assign|occupy)|cannot be used|take.*out of service|block\w*|vacat\w*)\b/.test(s);
@@ -460,8 +479,10 @@ export class HotelEngine {
     if (/\b(?:both cleaners|two cleaners)\b.*\b(?:back|available again)\b/.test(s)) this.maxCleaners = 2;
     if (/\b(?:repairer|repair person|maintenance person)\b.*\b(?:unavailable|off sick|has left)\b/.test(s)) this.repairer = false;
     if (open) for (const rk of targeted) { this.blocked.delete(rk); this.releaseAt.delete(rk); this.evacuate.delete(rk); }
-    if (closure || move) for (const rk of targeted) {
+    const noStay = /(?:nobody|no one|no guests?) (?:can|may|must|should) (?:stay|remain)|need another room|must be moved/.test(s);
+    if (closure || move || noStay) for (const rk of targeted) {
       this.blocked.add(rk);
+      if (noStay) this.evacuate.add(rk);
       if (Number.isFinite(timedEnd) && timedEnd > this.at()) this.releaseAt.set(rk, timedEnd + 1);
       else this.releaseAt.delete(rk);
       if (!newOnly && (move || /\b(?:unsafe|danger\w*|evacuat\w*|closure|closed|close|out of service)\b/.test(s))) this.evacuate.add(rk);
@@ -519,7 +540,10 @@ export class HotelEngine {
       for (const rk of rooms) {
         if (cmd === 'block') { this.blocked.add(rk); this.releaseAt.delete(rk); }
         else if (cmd === 'evacuate') { this.blocked.add(rk); this.releaseAt.delete(rk); this.evacuate.add(rk); }
-        else if (cmd === 'unblock') { this.blocked.delete(rk); this.releaseAt.delete(rk); this.evacuate.delete(rk); this.faulted.delete(rk); }
+        else if (cmd === 'unblock') {
+          this.blocked.delete(rk); this.releaseAt.delete(rk); this.inspection.delete(rk);
+          if (!this.faulted.has(rk)) this.evacuate.delete(rk);
+        }
         else if (cmd === 'clean') this.priorityClean.add(rk);
         else if (cmd === 'repair') this.queueRepair({ room: this.rawRoom(rk), when: this.at(), urgent: true });
       }
@@ -557,9 +581,9 @@ export class HotelEngine {
       if (err.status === 401 || err.status === 403 || !this.initialized) throw err;
       if (/day is over|day.*finished/i.test(err.message)) { this.done = true; return; }
       this.say('WARN', 'Event poll temporarily unavailable: ' + err.message);
-      // Short interruptions cannot block a known arrival. Longer outages
-      // demand a new event snapshot before committing any actions.
-      if (this.realNow() - this.lastEvents > 5000) throw err;
+      // A missed event could be a cancellation or a room closure.
+      // Keep the event cursor and retry before making any further assignments.
+      return;
     }
     await this.recoverArrivals();
     await this.syncRooms();
@@ -574,3 +598,4 @@ export class HotelEngine {
     await this.dispatchCleaning();
   }
 }
+

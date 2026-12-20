@@ -48,7 +48,7 @@ async function readSecret() {
 
 async function main() {
   if (process.argv.includes('--help')) { console.log(HELP); return; }
-  console.log('\nHOTEL OPS v4 | Live Operations Agent\nNo dependencies, no hosting, no third-party AI service.\n');
+  console.log('\nHOTEL OPS post-run | Live Operations Agent\nNo dependencies, no hosting, no third-party AI service.\n');
   const key = await readSecret();
   if (!key) throw new Error('No API key provided');
   fs.mkdirSync('logs', { recursive: true });
@@ -101,4 +101,5 @@ async function main() {
   console.log(engine.done ? '\nHotel day reported finished. Check the interview page for results.' : '\nAgent stopped. The hotel day, if active, may continue.');
 }
 main().catch(e => { console.error('Startup error:', e.message); process.exitCode = 1; });
+
 
