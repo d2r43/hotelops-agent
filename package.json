@@ -1,0 +1,10 @@
+{
+  "name": "hotelops-agent",
+  "version": "4.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Event-driven hotel operations agent",
+  "scripts": { "start": "node main.mjs", "test": "node --test" },
+  "engines": { "node": ">=20" }
+}
+
